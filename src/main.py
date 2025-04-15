@@ -3,14 +3,22 @@ import time
 import threading
 import datetime
 import os
+import pandas as pd
+import pytz
+import sqlite3
+from tabulate import tabulate
 
 from dotenv import load_dotenv
 from ibapi.client import EClient
 from ibapi.wrapper import EWrapper
 from ibapi.contract import Contract
 # from ibapi.order import Order # Removed as not used for historical data focus
-from ibapi.ticktype import TickTypeEnum # Still useful for some error/info messages potentially
+from ibapi.ticktype import TickTypeEnum # Still useful for some error/info messages
 from ibapi.common import BarData # For historical data
+
+# Import local modules
+import screener
+import patterns
 
 # --- Configuration & Logging Setup ---
 load_dotenv() # Load environment variables from .env file
@@ -37,6 +45,8 @@ class IBKRApp(EWrapper, EClient):
         self.nextOrderId = None
         self.connected_event = threading.Event()
         self.request_events = {}
+        # Dictionary to store historical data by request ID
+        self.historical_data_store = {}  # {req_id: [bar1, bar2, ...]}
 
     def nextValidId(self, orderId: int):
         """ Receives the next valid order id after connection. """
@@ -120,24 +130,22 @@ class IBKRApp(EWrapper, EClient):
             if reqId is not None and reqId > 0: # reqId can be -1 or None for general messages
                  self.signal_request_completion(reqId)
 
-    # --- Market Data Callbacks (Live/Streaming) - Removed ---
-    # def tickPrice(...)
-    # def tickSize(...)
-    # def tickString(...)
-
     # --- Historical Data Callbacks ---
     def historicalData(self, reqId: int, bar: BarData):
         """ Handles incoming historical data bars. """
-        # super().historicalData(reqId, bar) # Superclass method is empty
-        # Log only first few bars per request to avoid flooding console
-        # A proper implementation would store/process the bars
-        logger.info(f"Historical Bar - ReqId: {reqId}, Time: {bar.date}, O: {bar.open}, H: {bar.high}, L: {bar.low}, C: {bar.close}, V: {bar.volume}")
-        # TODO: Add logic to process/store historical bars (e.g., add to a list/DataFrame)
+        # Store the bar in our data store
+        if reqId not in self.historical_data_store:
+            self.historical_data_store[reqId] = []
+        self.historical_data_store[reqId].append(bar)
+        
+        # Log only occasionally to avoid flooding console
+        if len(self.historical_data_store[reqId]) % 10 == 0 or len(self.historical_data_store[reqId]) == 1:
+            logger.debug(f"Historical Bar [{len(self.historical_data_store[reqId])}] - ReqId: {reqId}, Time: {bar.date}, O: {bar.open}, H: {bar.high}, L: {bar.low}, C: {bar.close}, V: {bar.volume}")
 
     def historicalDataEnd(self, reqId: int, start: str, end: str):
         """ Indicates the end of a historical data request. """
         super().historicalDataEnd(reqId, start, end)
-        logger.info(f"Historical Data End - ReqId: {reqId}, Start: {start}, End: {end}")
+        logger.info(f"Historical Data End - ReqId: {reqId}, Start: {start}, End: {end}, Bars: {len(self.historical_data_store.get(reqId, []))}")
         # Signal completion for this request
         self.signal_request_completion(reqId)
 
@@ -187,100 +195,380 @@ def create_stock_contract(symbol="AAPL", exchange="SMART", currency="USD"):
     # contract.primaryExchange = "NASDAQ" # or NYSE, ARCA, etc.
     return contract
 
+# --- Helper Function to Convert BarData to DataFrame ---
+def bars_to_dataframe(bars):
+    """
+    Convert a list of BarData objects to pandas DataFrame.
+    
+    Args:
+        bars (list): List of BarData objects.
+    
+    Returns:
+        pd.DataFrame: DataFrame with columns open, high, low, close, volume.
+                      Index is the parsed date.
+    """
+    if not bars:
+        return None
+    
+    try:
+        # Convert BarData objects to dict format for pandas
+        df = pd.DataFrame([{
+            'date': parse_bar_date(bar.date),
+            'open': bar.open,
+            'high': bar.high,
+            'low': bar.low,
+            'close': bar.close,
+            'volume': bar.volume
+        } for bar in bars])
+        
+        # Set the date as index
+        df.set_index('date', inplace=True)
+        
+        # Sort by date (should already be sorted, but just in case)
+        df.sort_index(inplace=True)
+        
+        return df
+    except Exception as e:
+        logger.error(f"Error converting bars to DataFrame: {e}", exc_info=True)
+        return None
+
+def parse_bar_date(date_str):
+    """
+    Parse date string from IB API into pandas datetime.
+    Handles various formats including timezone information.
+    
+    Args:
+        date_str (str): Date string from IB API
+    
+    Returns:
+        pd.Timestamp: Parsed datetime
+    """
+    try:
+        if ' ' not in date_str:
+            # Unix timestamp format
+            return pd.to_datetime(int(date_str), unit='s')
+            
+        # Check if date contains timezone information
+        if 'US/Eastern' in date_str or 'GMT' in date_str or any(tz in date_str for tz in pytz.all_timezones):
+            # Extract the date and time part without timezone
+            date_parts = date_str.split(' ')
+            date_part = date_parts[0]
+            time_part = date_parts[1] if len(date_parts) > 1 else "00:00:00"
+            
+            # Format: YYYYMMDD HH:MM:SS
+            datetime_str = f"{date_part[:4]}-{date_part[4:6]}-{date_part[6:8]} {time_part}"
+            dt = pd.to_datetime(datetime_str)
+            
+            # Handle timezone if present (but we've already extracted the datetime part)
+            # This allows us to work with the parsed date even if we can't fully handle the timezone
+            return dt
+        else:
+            # Try standard pandas parsing for simpler formats
+            return pd.to_datetime(date_str)
+    except Exception as e:
+        logger.warning(f"Error parsing date '{date_str}': {e}")
+        # Fallback to parsing just the date portion if possible
+        try:
+            if len(date_str) >= 8:
+                date_part = date_str[:8]
+                return pd.to_datetime(f"{date_part[:4]}-{date_part[4:6]}-{date_part[6:8]}")
+        except:
+            pass
+        # If all else fails, return current time as a last resort
+        logger.error(f"Could not parse date string: {date_str}")
+        return pd.Timestamp.now()
+
+# --- Database Functionality --- #
+def initialize_database():
+    """
+    Initialize SQLite database and create tables if they don't exist.
+    
+    Returns:
+        sqlite3.Connection: Database connection object
+    """
+    db_path = os.getenv("DB_PATH", "trading_patterns.db")
+    logger.info(f"Initializing database at {db_path}")
+    
+    conn = sqlite3.connect(db_path)
+    
+    # Create pattern_results table if it doesn't exist
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS pattern_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            date TEXT NOT NULL,
+            h_pattern INTEGER,
+            pivot_pattern TEXT,
+            notes TEXT,
+            created_at TEXT
+        )
+    ''')
+    conn.commit()
+    
+    return conn
+
+def save_pattern_results(conn, results):
+    """
+    Save pattern detection results to database.
+    
+    Args:
+        conn (sqlite3.Connection): Database connection
+        results (list): List of dictionaries containing pattern results
+    
+    Returns:
+        bool: True if successful, False otherwise
+    """
+    try:
+        cursor = conn.cursor()
+        for result in results:
+            cursor.execute('''
+                INSERT INTO pattern_results 
+                (symbol, date, h_pattern, pivot_pattern, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', (
+                result['symbol'],
+                result['date'],
+                1 if result['h_pattern'] else 0,
+                result['pivot_pattern'],
+                result.get('notes', ''),
+                datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            ))
+        
+        conn.commit()
+        logger.info(f"Saved {len(results)} pattern results to database")
+        return True
+    except Exception as e:
+        logger.error(f"Error saving pattern results to database: {e}", exc_info=True)
+        return False
+
+def display_pattern_summary(results):
+    """
+    Display a summary of pattern detection results.
+    
+    Args:
+        results (list): List of dictionaries containing pattern results
+    """
+    if not results:
+        logger.info("No pattern detection results to display")
+        return
+    
+    # Prepare data for tabulate
+    table_data = []
+    for result in results:
+        h_pattern_status = "Detected" if result['h_pattern'] else "Not Detected"
+        pivot_status = result['pivot_pattern'] if result['pivot_pattern'] != "none" else "Not Detected"
+        table_data.append([
+            result['symbol'],
+            h_pattern_status,
+            pivot_status
+        ])
+    
+    # Display summary table
+    headers = ["Symbol", "H-Pattern", "30min Pivot"]
+    table = tabulate(table_data, headers=headers, tablefmt="grid")
+    
+    logger.info("\n--- Pattern Detection Summary ---\n" + table)
+
+# --- Helper Function to Request Historical Data ---
+def request_historical_data_for_pattern(app, symbol, pattern_type):
+    """
+    Requests historical data appropriate for a specific pattern detection.
+    
+    Args:
+        app (IBKRApp): The connected IBKR application instance.
+        symbol (str): The stock symbol.
+        pattern_type (str): "h_pattern" or "30min_pivot"
+    
+    Returns:
+        tuple: (req_id, df) - The request ID and resulting DataFrame, or (None, None) on failure.
+    """
+    contract = create_stock_contract(symbol)
+    req_id = app.get_next_request_id()
+    if not req_id:
+        logger.error(f"Could not get request ID for {pattern_type} data request ({symbol}).")
+        return None, None
+    
+    # Initialize storage for this request
+    if req_id in app.historical_data_store:
+        del app.historical_data_store[req_id]
+    app.historical_data_store[req_id] = []
+    
+    # Configure request parameters based on pattern type
+    if pattern_type == "h_pattern":
+        # For h-pattern, 30-minute or 1-hour data for a longer period
+        barSize = "30 mins"
+        duration = "2 D"  # 2 days
+    elif pattern_type == "30min_pivot":
+        # For 30-min pivot pattern, 30-minute data for enough bars to see inside pattern
+        barSize = "30 mins"
+        duration = "1 D"  # 1 day
+    else:
+        logger.error(f"Unknown pattern type: {pattern_type}")
+        return None, None
+    
+    # Common parameters
+    endDateTime = ""  # now
+    whatToShow = "TRADES"
+    useRTH = 1  # Regular Trading Hours
+    formatDate = 1  # Readable dates
+    keepUpToDate = False  # Historical only, not live updates
+    
+    logger.info(f"Requesting {duration} of {barSize} bars for {symbol} for {pattern_type}... Req ID: {req_id}")
+    app.reqHistoricalData(
+        req_id,
+        contract,
+        endDateTime,
+        duration,
+        barSize,
+        whatToShow,
+        useRTH,
+        formatDate,
+        keepUpToDate,
+        []
+    )
+    
+    # Wait for data
+    if not app.wait_for_request_completion(req_id, timeout=30):
+        logger.warning(f"Timeout waiting for historical data request ({symbol}, {pattern_type}).")
+        if req_id in app.historical_data_store:
+            logger.warning(f"Request timed out but received {len(app.historical_data_store[req_id])} bars.")
+            # We'll continue with partial data
+        else:
+            return None, None
+    
+    # Convert data to DataFrame
+    bars = app.historical_data_store.get(req_id, [])
+    df = bars_to_dataframe(bars)
+    
+    # Don't delete data here, leave it for the caller to clean up
+    
+    return req_id, df
+
 # --- Main Execution --- #
 if __name__ == "__main__":
-    logger.info("Starting historical data application...")
-
+    logger.info("Starting Trading Pattern Detection Application...")
+    
+    # Initialize IBKR connection
     app = IBKRApp()
-
+    
     ib_host = os.getenv("IB_HOST", "127.0.0.1")
     ib_port = int(os.getenv("IB_PORT", 7496))
     ib_client_id = int(os.getenv("IB_CLIENT_ID", 1))
-
+    
     logger.info(f"Connecting to IBKR at {ib_host}:{ib_port} with Client ID {ib_client_id}")
     app.connect(ib_host, ib_port, ib_client_id)
-
+    
     # Start the message processing loop in a separate thread
     api_thread = threading.Thread(target=app.run_loop, daemon=True)
     api_thread.start()
-
-    # Wait for connection and nextValidId
-    if not app.connected_event.wait(timeout=10): # Wait up to 10 seconds
+    
+    # Wait for connection
+    if not app.connected_event.wait(timeout=10):
         logger.error("Failed to connect or receive nextValidId within timeout.")
-        # Attempt cleanup even on failure (though disconnect might not work if never connected)
         try:
             app.stop()
         except Exception as e:
-             logger.error(f"Exception during stop on connection failure: {e}")
+            logger.error(f"Exception during stop on connection failure: {e}")
         exit(1)
-
-    # --- Example Usage --- #
-
-    # Create a contract object
-    stock_contract = create_stock_contract("AAPL")
-
-    # 1. Get Head Timestamp (Earliest available data)
-    logger.info("--- Demonstrating Head Timestamp Request ---")
-    head_req_id = app.get_next_request_id()
-    if head_req_id:
-        # Request format 1 (string YYYYMMDD hh:mm:ss TZ) - recommended for readability
-        logger.info(f"Requesting head timestamp for {stock_contract.symbol} (Format 1)... Req ID: {head_req_id}")
-        app.reqHeadTimeStamp(head_req_id, stock_contract, "TRADES", 0, 1) # useRTH=0 to get earliest overall
-        app.wait_for_request_completion(head_req_id)
-    else:
-        logger.error("Could not get request ID for head timestamp.")
-
-    # 2. Request Historical Data for Various Intervals
-    logger.info("--- Demonstrating Historical Data Requests for Different Intervals ---")
-
-    # Define intervals and corresponding durations
-    # Bar Size Setting: 1 secs, 5 secs, 10 secs(v9.75+), 15 secs, 30 secs
-    #                   1 min, 2 mins, 3 mins, 5 mins, 10 mins, 15 mins, 20 mins, 30 mins
-    #                   1 hour, 2 hours, 3 hours, 4 hours, 8 hours
-    #                   1 day, 1 week, 1 month
-    intervals_to_test = {
-        # Bar Size: Duration String
-        "5 secs": "1800 S", # 30 minutes of 5-sec bars
-        "1 min": "1 D",      # 1 day of 1-min bars
-        "15 mins": "1 D",     # 1 day of 15-min bars
-        "1 hour": "5 D",     # 5 days of 1-hour bars
-        "1 day": "1 M",      # 1 month of daily bars
-    }
-
-    # Set common parameters
-    endDateTime = "" # Empty string = use current time as end time
-    whatToShow = "TRADES"
-    useRTH = 1 # 1 = Only data within Regular Trading Hours, 0 = All data
-    formatDate = 1 # 1 = yyyyMMdd{space}hh:mm:ss, 2 = epoch seconds
-    keepUpToDate = False # Don't need streaming updates for historical data
-
-    for bar_size, duration in intervals_to_test.items():
-        hist_req_id = app.get_next_request_id()
-        if not hist_req_id:
-            logger.error(f"Could not get request ID for historical data ({bar_size}). Skipping.")
-            continue
-
-        logger.info(f"Requesting {duration} of {bar_size} bars for {stock_contract.symbol} ending '{endDateTime or 'now'}'... Req ID: {hist_req_id}")
-        app.reqHistoricalData(
-            hist_req_id,
-            stock_contract,
-            endDateTime,
-            duration,
-            bar_size,
-            whatToShow,
-            useRTH,
-            formatDate,
-            keepUpToDate,
-            [] # Chart options (usually empty)
-        )
-        # Wait for historicalDataEnd callback for this specific request
-        app.wait_for_request_completion(hist_req_id)
-        logger.info(f"--- Finished request for {bar_size} bars ---")
-        time.sleep(1) # Small pause between requests
-
-    # --- Cleanup ---
-    logger.info("All historical data requests complete. Stopping application...")
+    
+    # Initialize database
+    db_conn = initialize_database()
+    
+    # List to store pattern detection results
+    pattern_results = []
+    
+    # --- Run Stock Screener --- #
+    logger.info("--- Running Stock Screener to Find Target Symbols ---")
+    try:
+        target_symbols = screener.start_stock_screener(app)
+        if not target_symbols:
+            logger.warning("No symbols passed the screening process. Using default example list.")
+            target_symbols = ["AAPL", "MSFT", "AMZN", "GOOGL", "TSLA"]
+    except Exception as e:
+        logger.error(f"Error during stock screening: {e}", exc_info=True)
+        logger.warning("Using default example symbols after screening error.")
+        target_symbols = ["AAPL", "MSFT", "AMZN", "GOOGL", "TSLA"]
+    
+    # --- Check Patterns for Each Target Symbol --- #
+    logger.info(f"--- Checking Trading Patterns for {len(target_symbols)} Symbols ---")
+    
+    for symbol in target_symbols:
+        logger.info(f"Analyzing patterns for {symbol}...")
+        
+        # Initialize result dictionary for this symbol
+        result = {
+            'symbol': symbol,
+            'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+            'h_pattern': False,
+            'pivot_pattern': 'none',
+            'notes': ''
+        }
+        
+        # --- Check for H-Pattern --- #
+        req_id, h_pattern_data = request_historical_data_for_pattern(app, symbol, "h_pattern")
+        
+        if h_pattern_data is not None and not h_pattern_data.empty:
+            # Check for h-pattern
+            h_pattern_detected = patterns.detect_h_pattern(h_pattern_data)
+            result['h_pattern'] = h_pattern_detected
+            
+            if h_pattern_detected:
+                logger.info(f"!!! H-PATTERN DETECTED for {symbol} !!!")
+                result['notes'] += "H-pattern detected. "
+            else:
+                logger.info(f"No h-pattern detected for {symbol}")
+            
+            # Clean up data for this request
+            if req_id in app.historical_data_store:
+                del app.historical_data_store[req_id]
+        else:
+            logger.warning(f"Could not retrieve or process h-pattern data for {symbol}.")
+            result['notes'] += "Failed to retrieve h-pattern data. "
+        
+        # --- Check for 30-Minute Pivot Pattern --- #
+        req_id, pivot_pattern_data = request_historical_data_for_pattern(app, symbol, "30min_pivot")
+        
+        if pivot_pattern_data is not None and not pivot_pattern_data.empty:
+            # Check for 30-min pivot
+            pivot_result = patterns.detect_30_min_pivot(pivot_pattern_data)
+            result['pivot_pattern'] = pivot_result
+            
+            if pivot_result == "break_up":
+                logger.info(f"!!! 30-MINUTE PIVOT (UPWARD BREAK) DETECTED for {symbol} !!!")
+                result['notes'] += "30-min pivot with upward break detected. "
+            elif pivot_result == "break_down":
+                logger.info(f"!!! 30-MINUTE PIVOT (DOWNWARD BREAK) DETECTED for {symbol} !!!")
+                result['notes'] += "30-min pivot with downward break detected. "
+            else:
+                logger.info(f"No 30-minute pivot detected for {symbol}")
+            
+            # Clean up data for this request
+            if req_id in app.historical_data_store:
+                del app.historical_data_store[req_id]
+        else:
+            logger.warning(f"Could not retrieve or process 30-min pivot data for {symbol}.")
+            result['notes'] += "Failed to retrieve 30-min pivot data. "
+        
+        # Add result to results list
+        pattern_results.append(result)
+        
+        # Small pause between symbols to manage request rate
+        time.sleep(1)
+    
+    # --- Display Summary and Save to Database --- #
+    display_pattern_summary(pattern_results)
+    
+    # Save results to database
+    if pattern_results:
+        save_pattern_results(db_conn, pattern_results)
+    
+    # Close database connection
+    db_conn.close()
+    
+    # --- Cleanup and Exit --- #
+    logger.info("All pattern detection complete.")
     app.stop()
-    # Wait for the API thread to finish
+    # Wait for the API thread to finish (with timeout to prevent hanging)
     api_thread.join(timeout=5)
-    logger.info("Application finished.") 
+    logger.info("Trading Pattern Detection Application finished.") 

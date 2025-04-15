@@ -1,2 +1,4 @@
-ibapi
-python-dotenv 
+python-dotenv
+pandas
+tabulate
+pytz 

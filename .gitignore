@@ -124,3 +124,7 @@ dmypy.json
 # Cloud integration
 .idea
 .vscode 
+
+# Database
+*.db
+*.db-journal
