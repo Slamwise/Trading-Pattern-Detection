@@ -10,6 +10,7 @@ A monitoring system for detecting specific stock patterns using the Interactive 
   - "30 minute pivot": Two inside 30-minute candles followed by a high volume break in either direction
 - Sends alerts when patterns are detected
 - Uses IBKR API for real-time market data
+- Stores historical price data in SQLite database for efficient memory usage
 
 ## Setup
 
@@ -24,6 +25,7 @@ A monitoring system for detecting specific stock patterns using the Interactive 
 - Node.js 14+
 - Interactive Brokers account with TWS or IB Gateway running
 - API permissions enabled in TWS/Gateway
+- SQLite (included with dependency)
 
 ## Configuration
 
@@ -31,6 +33,13 @@ Edit the `.env` file to configure:
 - IBKR API connection details
 - Stock screening parameters
 - Alert settings
+
+## Data Storage
+
+The application stores all candlestick data in a SQLite database located in the `data/` directory:
+- Historical price data is saved automatically
+- Database is cleaned up daily, removing data older than 3 days
+- No manual database maintenance required
 
 ## License
 

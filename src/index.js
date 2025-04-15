@@ -252,4 +252,7 @@ process.on('SIGINT', async () => {
 });
 
 // Start the application
-startApp(); 
+startApp().catch(error => {
+  logger.error('Failed to start application:', error);
+  process.exit(1);
+}); 

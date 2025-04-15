@@ -111,7 +111,7 @@ function getHistoricalData(ibkr, symbol, duration = '1 D', barSize = '30 mins') 
       // Timeout if request takes too long
       setTimeout(() => {
         reject(new Error(`Historical data request for ${symbol} timed out`));
-      }, 30000);
+      }, 60000);
       
     } catch (error) {
       logger.error(`Error getting historical data for ${symbol}:`, error);

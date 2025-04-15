@@ -65,4 +65,8 @@ data/
 TWS.jar
 
 # Exclude any data backups
-backups/ 
+backups/
+
+# SQLite database files
+*.db
+*.sqlite 

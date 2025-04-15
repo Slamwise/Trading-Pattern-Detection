@@ -1,5 +1,6 @@
 const { getHistoricalData } = require('../api/ibkr');
 const logger = require('../utils/logger');
+const db = require('../utils/database');
 
 /**
  * Set up pattern detectors for stock monitoring
@@ -10,8 +11,11 @@ function setupPatternDetectors(ibkr) {
   // Store active monitoring jobs
   const monitoringJobs = new Map();
   
-  // Store candlestick data for each symbol and timeframe
-  const candlestickDatabase = new Map();
+  // Initialize the SQLite database for candlestick storage
+  db.initializeDatabase();
+  
+  // Store current candles being built for each symbol and timeframe
+  const currentCandles = new Map();
   
   /**
    * Get an array of timeframes to check, from 15 minutes to 4 hours with 5-minute intervals where supported
@@ -56,12 +60,12 @@ function setupPatternDetectors(ibkr) {
       // Get all timeframes to monitor
       const timeframes = getTimeframes();
       
-      // Create map for this symbol if it doesn't exist
-      if (!candlestickDatabase.has(symbol)) {
-        candlestickDatabase.set(symbol, new Map());
+      // Initialize the map for current candles for this symbol
+      if (!currentCandles.has(symbol)) {
+        currentCandles.set(symbol, new Map());
       }
       
-      const symbolData = candlestickDatabase.get(symbol);
+      const symbolCurrentCandles = currentCandles.get(symbol);
       
       // Load initial historical data for each timeframe
       for (const { duration, barSize } of timeframes) {
@@ -72,8 +76,38 @@ function setupPatternDetectors(ibkr) {
         
         if (candles.length > 0) {
           // Store in database
-          symbolData.set(barSize, candles);
+          db.saveCandlesticks(symbol, barSize, candles);
           logger.debug(`Loaded ${candles.length} ${barSize} candles for ${symbol}`);
+          
+          // Set up current candle for this timeframe
+          const lastCandle = candles[candles.length - 1];
+          
+          // Get the timeframe in minutes
+          let minutes;
+          if (barSize.includes('mins')) {
+            minutes = parseInt(barSize);
+          } else if (barSize.includes('hour')) {
+            minutes = parseInt(barSize) * 60;
+          } else {
+            minutes = 30; // Default fallback
+          }
+          
+          // Calculate when the next candle should start
+          const lastCandleTime = lastCandle.date;
+          const candleInterval = minutes * 60 * 1000; // Convert to milliseconds
+          const nextCandleTime = new Date(Math.ceil(lastCandleTime.getTime() / candleInterval) * candleInterval);
+          
+          // Initialize current candle for this timeframe
+          symbolCurrentCandles.set(barSize, {
+            date: nextCandleTime,
+            open: lastCandle.close, // Initialize with last close
+            high: lastCandle.close,
+            low: lastCandle.close,
+            close: lastCandle.close,
+            volume: 0,
+            minutesPeriod: minutes,
+            lastUpdateTime: new Date()
+          });
         } else {
           logger.warn(`No historical ${barSize} data available for ${symbol}`);
         }
@@ -99,43 +133,7 @@ function setupPatternDetectors(ibkr) {
       
       logger.info(`Setting up real-time data subscription for ${symbol}`);
       
-      // Data for current in-progress candles for each timeframe
-      const currentCandles = new Map();
-      const symbolData = candlestickDatabase.get(symbol);
-      
-      // Initialize current candles for each timeframe
-      for (const barSize of symbolData.keys()) {
-        // Get the most recent candle for this timeframe
-        const candles = symbolData.get(barSize);
-        const lastCandle = candles[candles.length - 1];
-        
-        // Get the timeframe in minutes
-        let minutes;
-        if (barSize.includes('mins')) {
-          minutes = parseInt(barSize);
-        } else if (barSize.includes('hour')) {
-          minutes = parseInt(barSize) * 60;
-        } else {
-          minutes = 30; // Default fallback
-        }
-        
-        // Calculate when the next candle should start
-        const lastCandleTime = lastCandle.date;
-        const candleInterval = minutes * 60 * 1000; // Convert to milliseconds
-        const nextCandleTime = new Date(Math.ceil(lastCandleTime.getTime() / candleInterval) * candleInterval);
-        
-        // Create a new current candle
-        currentCandles.set(barSize, {
-          date: nextCandleTime,
-          open: lastCandle.close, // Initialize with last close
-          high: lastCandle.close,
-          low: lastCandle.close,
-          close: lastCandle.close,
-          volume: 0,
-          minutesPeriod: minutes,
-          lastUpdateTime: new Date()
-        });
-      }
+      const symbolCurrentCandles = currentCandles.get(symbol);
       
       // Set up tick price handler
       ibkr.on('tickPrice', (tickerId, field, price) => {
@@ -153,7 +151,7 @@ function setupPatternDetectors(ibkr) {
           // Field 8 is volume
           if (field === 8) {
             // Update volume in candles
-            for (const [barSize, candle] of currentCandles.entries()) {
+            for (const [barSize, candle] of symbolCurrentCandles.entries()) {
               candle.volumeTotal = size;
             }
           }
@@ -165,7 +163,7 @@ function setupPatternDetectors(ibkr) {
         const now = new Date();
         
         // Update all timeframe candles
-        for (const [barSize, candle] of currentCandles.entries()) {
+        for (const [barSize, candle] of symbolCurrentCandles.entries()) {
           // Calculate volume since last update (simple approximation)
           const timeSinceLastUpdate = now - candle.lastUpdateTime;
           const volumeIncrement = Math.max(1, Math.floor(timeSinceLastUpdate / 1000)); // 1 share per second as minimum
@@ -191,20 +189,14 @@ function setupPatternDetectors(ibkr) {
               volume: candle.volume
             };
             
-            // Get existing candles for this timeframe
-            const candles = symbolData.get(barSize);
+            // Save candle to database
+            db.saveCandlesticks(symbol, barSize, [completedCandle]);
             
-            // Add new candle
-            candles.push(completedCandle);
-            
-            // Keep only the last 24 hours of data
-            const oneDayAgo = new Date(now.getTime() - (24 * 60 * 60 * 1000));
-            const filteredCandles = candles.filter(c => c.date >= oneDayAgo);
-            symbolData.set(barSize, filteredCandles);
+            logger.debug(`Completed ${barSize} candle for ${symbol} - O:${completedCandle.open} H:${completedCandle.high} L:${completedCandle.low} C:${completedCandle.close} V:${completedCandle.volume}`);
             
             // Start a new candle
             const nextCandleTime = new Date(candle.date.getTime() + (candle.minutesPeriod * 60 * 1000));
-            currentCandles.set(barSize, {
+            symbolCurrentCandles.set(barSize, {
               date: nextCandleTime,
               open: price,
               high: price,
@@ -214,8 +206,6 @@ function setupPatternDetectors(ibkr) {
               minutesPeriod: candle.minutesPeriod,
               lastUpdateTime: now
             });
-            
-            logger.debug(`Completed ${barSize} candle for ${symbol} - O:${completedCandle.open} H:${completedCandle.high} L:${completedCandle.low} C:${completedCandle.close} V:${completedCandle.volume}`);
           }
         }
       }
@@ -275,78 +265,34 @@ function setupPatternDetectors(ibkr) {
   }
   
   /**
-   * Scan for h-patterns using local candlestick data
+   * Scan for local h-patterns
    * @param {string} symbol - Stock symbol
-   * @returns {Promise<Object|null>} Pattern details if detected, null otherwise
+   * @returns {Object|null} h-pattern result or null
    */
   function scanLocalHPatterns(symbol) {
     try {
-      // Check if we have data for this symbol
-      if (!candlestickDatabase.has(symbol)) {
-        logger.warn(`No candlestick data available for ${symbol}`);
-        return null;
-      }
+      const timeframes = getTimeframes();
       
-      const symbolData = candlestickDatabase.get(symbol);
-      
-      // Track results across all timeframes
-      const results = [];
-      
-      // Check each timeframe
-      for (const [barSize, candles] of symbolData.entries()) {
-        if (candles.length < 10) {
-          logger.debug(`Not enough ${barSize} data for ${symbol} (${candles.length} candles)`);
-          continue; // Not enough data for meaningful analysis
-        }
+      // Check each timeframe for h-patterns
+      for (const { barSize } of timeframes) {
+        // Get last 10 candles for this timeframe
+        const endDate = new Date();
+        const startDate = new Date(endDate.getTime() - (24 * 60 * 60 * 1000)); // 24 hours ago
+        const candles = db.getCandlesticks(symbol, barSize, startDate, endDate);
         
-        // Use a sliding window to check for h-patterns at different start points
-        // Start from the oldest possible 5-candle window and move forward
-        for (let i = 0; i <= candles.length - 5; i++) {
-          const windowCandles = candles.slice(i, i + 5);
-          if (detectHPattern(windowCandles)) {
-            const patternEndTime = windowCandles[4].date;
-            
-            // Get number of minutes for this bar size
-            let barSizeMinutes;
-            if (barSize.includes('mins')) {
-              barSizeMinutes = parseInt(barSize);
-            } else if (barSize.includes('hour')) {
-              barSizeMinutes = parseInt(barSize) * 60;
-            } else {
-              barSizeMinutes = 30; // Default fallback
-            }
-            
-            // Get the most recent candle for this timeframe
-            const latestCandleTime = candles[candles.length - 1].date;
-            
-            // Only alert for relatively recent patterns (within the last 3 bars)
-            const timeSincePatternEnd = latestCandleTime - patternEndTime;
-            const barsAgo = timeSincePatternEnd / (barSizeMinutes * 60 * 1000);
-            const isRecent = barsAgo <= 3;
-            
-            if (isRecent) {
-              logger.debug(`Found h-pattern in ${symbol} on ${barSize} timeframe, ${barsAgo.toFixed(2)} bars ago`);
-              
-              results.push({
-                timeframe: barSize,
-                pattern: 'h-pattern',
-                direction: 'bearish',
-                candles: windowCandles,
-                startIndex: i,
-                patternEndTime,
-                barsAgo
-              });
-            }
+        if (candles.length >= 5) {
+          // Check for h-pattern in the most recent candles
+          const result = detectHPattern(candles.slice(-10));
+          
+          if (result) {
+            return {
+              pattern: 'h-pattern',
+              timeframe: barSize,
+              candles: candles.slice(-5), // Include the last 5 candles
+              barsAgo: result.barsAgo
+            };
           }
         }
-      }
-      
-      // Return the most recent pattern if any were found
-      if (results.length > 0) {
-        // Sort by pattern end time (most recent first)
-        results.sort((a, b) => b.patternEndTime - a.patternEndTime);
-        logger.info(`Found ${results.length} h-patterns for ${symbol} across different timeframes`);
-        return results[0];
       }
       
       return null;
@@ -357,9 +303,9 @@ function setupPatternDetectors(ibkr) {
   }
   
   /**
-   * Detect 30-minute pivot pattern
+   * Detect 30-minute pivot in candlestick data
    * @param {Array} candles - Array of candlestick data
-   * @returns {Object|null} Pattern details if detected, null otherwise
+   * @returns {Object|null} Pivot result or null
    */
   function detect30MinPivot(candles) {
     // We need at least 3 candles to detect a 30-minute pivot
@@ -413,78 +359,36 @@ function setupPatternDetectors(ibkr) {
   }
   
   /**
-   * Scan for pivot patterns using local candlestick data
+   * Scan for local pivot patterns
    * @param {string} symbol - Stock symbol
-   * @returns {Promise<Object|null>} Pattern details if detected, null otherwise
+   * @returns {Object|null} Pivot pattern result or null
    */
   function scanLocalPivotPatterns(symbol) {
     try {
-      // Check if we have data for this symbol
-      if (!candlestickDatabase.has(symbol)) {
-        logger.warn(`No candlestick data available for ${symbol}`);
-        return null;
-      }
+      const timeframes = getTimeframes();
       
-      const symbolData = candlestickDatabase.get(symbol);
-      
-      // Track results across all timeframes
-      const results = [];
-      
-      // Check each timeframe
-      for (const [barSize, candles] of symbolData.entries()) {
-        if (candles.length < 5) {
-          logger.debug(`Not enough ${barSize} data for ${symbol} (${candles.length} candles)`);
-          continue; // Not enough data for meaningful analysis
-        }
+      // Check each timeframe for pivot patterns
+      for (const { barSize } of timeframes) {
+        // Get last 20 candles for this timeframe
+        const endDate = new Date();
+        const startDate = new Date(endDate.getTime() - (24 * 60 * 60 * 1000)); // 24 hours ago
+        const candles = db.getCandlesticks(symbol, barSize, startDate, endDate);
         
-        // Use a sliding window to check for pivot patterns at different start points
-        for (let i = 0; i <= candles.length - 3; i++) {
-          const windowCandles = candles.slice(i, i + 3);
-          const pivotResult = detect30MinPivot(windowCandles);
+        if (candles.length >= 10) {
+          // Check for pivot in the most recent candles
+          const result = detect30MinPivot(candles.slice(-20));
           
-          if (pivotResult) {
-            const patternEndTime = windowCandles[2].date;
-            
-            // Get number of minutes for this bar size
-            let barSizeMinutes;
-            if (barSize.includes('mins')) {
-              barSizeMinutes = parseInt(barSize);
-            } else if (barSize.includes('hour')) {
-              barSizeMinutes = parseInt(barSize) * 60;
-            } else {
-              barSizeMinutes = 30; // Default fallback
-            }
-            
-            // Get the most recent candle for this timeframe
-            const latestCandleTime = candles[candles.length - 1].date;
-            
-            // Only alert for relatively recent patterns (within the last 2 bars)
-            const timeSincePatternEnd = latestCandleTime - patternEndTime;
-            const barsAgo = timeSincePatternEnd / (barSizeMinutes * 60 * 1000);
-            const isRecent = barsAgo <= 2;
-            
-            if (isRecent) {
-              logger.debug(`Found pivot pattern in ${symbol} on ${barSize} timeframe, ${barsAgo.toFixed(2)} bars ago`);
-              
-              results.push({
-                ...pivotResult,
-                timeframe: barSize,
-                candles: windowCandles,
-                startIndex: i,
-                patternEndTime,
-                barsAgo
-              });
-            }
+          if (result) {
+            return {
+              pattern: 'pivot',
+              timeframe: barSize,
+              direction: result.direction,
+              breakoutBar: result.breakoutBar,
+              candles: candles.slice(-10), // Include the last 10 candles
+              barsAgo: result.barsAgo
+            };
           }
         }
-      }
-      
-      // Return the most recent pattern if any were found
-      if (results.length > 0) {
-        // Sort by pattern end time (most recent first)
-        results.sort((a, b) => b.patternEndTime - a.patternEndTime);
-        logger.info(`Found ${results.length} pivot patterns for ${symbol} across different timeframes`);
-        return results[0];
       }
       
       return null;
@@ -495,8 +399,8 @@ function setupPatternDetectors(ibkr) {
   }
   
   /**
-   * Monitor a stock for patterns
-   * @param {Object} stock - Stock object with metrics
+   * Start monitoring a stock for patterns
+   * @param {Object} stock - Stock object with symbol
    * @param {Function} callback - Callback function for when a pattern is detected
    */
   async function monitorStock(stock, callback) {
@@ -554,6 +458,21 @@ function setupPatternDetectors(ibkr) {
       // Store the interval ID for cleanup
       monitoringJobs.set(stock.symbol, intervalId);
       
+      // Set up a database cleanup job to run daily
+      // This will delete data older than 3 days
+      if (!monitoringJobs.has('db-cleanup')) {
+        const cleanupInterval = setInterval(() => {
+          try {
+            const threeDaysAgo = new Date(Date.now() - (3 * 24 * 60 * 60 * 1000));
+            db.deleteOldData(threeDaysAgo);
+          } catch (error) {
+            logger.error('Error cleaning up old database records:', error);
+          }
+        }, 24 * 60 * 60 * 1000); // Run once per day
+        
+        monitoringJobs.set('db-cleanup', cleanupInterval);
+      }
+      
     } catch (error) {
       logger.error(`Failed to set up monitoring for ${stock.symbol}:`, error);
     }
@@ -577,9 +496,9 @@ function setupPatternDetectors(ibkr) {
       monitoringJobs.delete(`${symbol}-marketdata`);
     }
     
-    // Remove from candlestick database
-    if (candlestickDatabase.has(symbol)) {
-      candlestickDatabase.delete(symbol);
+    // Remove from current candles map
+    if (currentCandles.has(symbol)) {
+      currentCandles.delete(symbol);
     }
     
     logger.info(`Stopped monitoring ${symbol}`);
@@ -593,7 +512,7 @@ function setupPatternDetectors(ibkr) {
     const symbols = new Set();
     
     for (const key of monitoringJobs.keys()) {
-      if (!key.includes('-')) {
+      if (!key.includes('-') && key !== 'db-cleanup') {
         symbols.add(key);
       }
     }
@@ -603,8 +522,17 @@ function setupPatternDetectors(ibkr) {
       stopMonitoring(symbol);
     }
     
+    // Clear cleanup interval if it exists
+    if (monitoringJobs.has('db-cleanup')) {
+      clearInterval(monitoringJobs.get('db-cleanup'));
+      monitoringJobs.delete('db-cleanup');
+    }
+    
     monitoringJobs.clear();
-    candlestickDatabase.clear();
+    currentCandles.clear();
+    
+    // Close database connection
+    db.closeDatabase();
   }
   
   return {
