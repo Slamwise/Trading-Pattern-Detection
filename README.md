@@ -1,46 +1,44 @@
-# Trading Pattern Detection
+# Trading Pattern Detection (Python)
 
-A monitoring system for detecting specific stock patterns using the Interactive Brokers (IBKR) API.
+A Python application for connecting to the Interactive Brokers (IBKR) API to monitor market data and detect trading patterns.
 
-## Features
+## Features (Planned)
 
-- Monitors top 25 stocks based on volume, volatility, and market cap
-- Detects the following patterns:
-  - "h pattern": Candlestick pattern shaped like lowercase h, indicating a likely break below
-  - "30 minute pivot": Two inside 30-minute candles followed by a high volume break in either direction
-- Sends alerts when patterns are detected
-- Uses IBKR API for real-time market data
-- Stores historical price data in SQLite database for efficient memory usage
+- Connection to IBKR TWS/Gateway API.
+- Real-time and historical market data retrieval.
+- Stock screening capabilities.
+- Trading pattern detection (e.g., "h pattern", "30 minute pivot").
+- Alerting mechanism.
 
 ## Setup
 
-1. Clone this repository
-2. Install dependencies: `npm install`
-3. Copy `.env.example` to `.env` and fill in your IBKR API credentials
-4. Start Interactive Brokers TWS or IB Gateway
-5. Run the application: `npm start`
+1.  Ensure you have Python 3 installed.
+2.  Clone this repository.
+3.  Create a virtual environment (optional but recommended):
+    ```bash
+    python -m venv venv
+    source venv/bin/activate  # On Windows use `venv\Scripts\activate`
+    ```
+4.  Install dependencies:
+    ```bash
+    pip install -r requirements.txt
+    ```
+5.  Copy `.env.example` to `.env` and fill in your IBKR connection details (Host, Port, Client ID).
+6.  Ensure IBKR TWS or IB Gateway is running and configured for API access.
+7.  Run the main application script (to be created).
 
 ## Requirements
 
-- Node.js 14+
-- Interactive Brokers account with TWS or IB Gateway running
-- API permissions enabled in TWS/Gateway
-- SQLite (included with dependency)
+- Python 3.x
+- `ibapi` library
+- `python-dotenv` library
+- Interactive Brokers account with TWS or IB Gateway running.
+- API permissions enabled in TWS/Gateway.
 
 ## Configuration
 
-Edit the `.env` file to configure:
-- IBKR API connection details
-- Stock screening parameters
-- Alert settings
-
-## Data Storage
-
-The application stores all candlestick data in a SQLite database located in the `data/` directory:
-- Historical price data is saved automatically
-- Database is cleaned up daily, removing data older than 3 days
-- No manual database maintenance required
+Configuration is managed via the `.env` file. See `.env.example` for details.
 
 ## License
 
-MIT 
+(Specify your license, e.g., MIT) 
