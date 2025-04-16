@@ -25,7 +25,10 @@ def get_potential_symbols():
     return [
         "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "BRK.B", "LLY", "JPM",
         "V", "XOM", "UNH", "JNJ", "MA", "PG", "AVGO", "ORCL", "HD", "CVX", "MRK",
-        "COST", "ABBV", "PEP", "ADBE", "CSCO", "BAC", "MCD", "TMO", "WMT", "CRM"
+        "COST", "ABBV", "PEP", "ADBE", "CSCO", "BAC", "MCD", "TMO", "WMT", "CRM",
+        "KO", "NFLX", "AMD", "INTC", "DIS", "VZ", "QCOM", "IBM", "GS", "MMM",
+        "CAT", "BA", "HON", "RTX", "GE", "F", "GM", "UBER", "PYPL", "SQ",
+        "PLTR", "AI", "COIN", "SOFI", "RIVN", "LCID", "NIO", "SNAP", "RBLX", "U"
         # Add more symbols as needed
     ]
 

@@ -298,12 +298,20 @@ def initialize_database():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             symbol TEXT NOT NULL,
             date TEXT NOT NULL,
-            h_pattern INTEGER,
-            pivot_pattern TEXT,
+            pattern_type TEXT NOT NULL,
+            timeframe TEXT,
+            status TEXT NOT NULL,
             notes TEXT,
-            created_at TEXT
+            created_at TEXT NOT NULL
         )
     ''')
+    # Remove old columns if they exist (optional, handle carefully)
+    # try:
+    #     cursor.execute('ALTER TABLE pattern_results DROP COLUMN h_pattern')
+    #     cursor.execute('ALTER TABLE pattern_results DROP COLUMN pivot_pattern')
+    # except sqlite3.OperationalError:
+    #     pass # Ignore if columns don't exist
+            
     conn.commit()
     
     return conn
@@ -314,29 +322,34 @@ def save_pattern_results(conn, results):
     
     Args:
         conn (sqlite3.Connection): Database connection
-        results (list): List of dictionaries containing pattern results
+        results (list): List of dictionaries containing detected pattern results
     
     Returns:
         bool: True if successful, False otherwise
     """
+    if not results: # Don't do anything if no patterns were detected
+        logger.info("No detected patterns to save.")
+        return True
+        
     try:
         cursor = conn.cursor()
         for result in results:
             cursor.execute('''
                 INSERT INTO pattern_results 
-                (symbol, date, h_pattern, pivot_pattern, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (symbol, date, pattern_type, timeframe, status, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             ''', (
                 result['symbol'],
                 result['date'],
-                1 if result['h_pattern'] else 0,
-                result['pivot_pattern'],
+                result['pattern_type'], 
+                result.get('timeframe'), # Use get() in case timeframe is missing (e.g. for errors)
+                result['status'],
                 result.get('notes', ''),
                 datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             ))
         
         conn.commit()
-        logger.info(f"Saved {len(results)} pattern results to database")
+        logger.info(f"Saved {len(results)} detected pattern results to database")
         return True
     except Exception as e:
         logger.error(f"Error saving pattern results to database: {e}", exc_info=True)
@@ -344,34 +357,47 @@ def save_pattern_results(conn, results):
 
 def display_pattern_summary(results):
     """
-    Display a summary of pattern detection results.
+    Display a summary of detected pattern results.
     
     Args:
-        results (list): List of dictionaries containing pattern results
+        results (list): List of dictionaries containing detected pattern results
+                        (each dict has 'symbol', 'pattern_type', 'timeframe', 'status').
     """
     if not results:
-        logger.info("No pattern detection results to display")
+        logger.info("No patterns detected to display")
         return
     
     # Prepare data for tabulate
     table_data = []
     for result in results:
-        h_pattern_status = "Detected" if result['h_pattern'] else "Not Detected"
-        pivot_status = result['pivot_pattern'] if result['pivot_pattern'] != "none" else "Not Detected"
+        # Example entry: ["AAPL", "h_pattern", "15 mins", "Detected"]
+        # Example entry: ["MSFT", "30min_pivot", "30 mins", "Detected (break_up)"]
         table_data.append([
-            result['symbol'],
-            h_pattern_status,
-            pivot_status
+            result.get('symbol', 'N/A'),
+            result.get('pattern_type', 'N/A'),
+            result.get('timeframe', 'N/A'), # Timeframe might be None/missing for errors
+            result.get('status', 'N/A')
         ])
     
     # Display summary table
-    headers = ["Symbol", "H-Pattern", "30min Pivot"]
-    table = tabulate(table_data, headers=headers, tablefmt="grid")
-    
-    logger.info("\n--- Pattern Detection Summary ---\n" + table)
+    headers = ["Symbol", "Pattern Type", "Timeframe", "Status"]
+    try:
+        table = tabulate(table_data, headers=headers, tablefmt="grid")
+        logger.info("\n--- Detected Pattern Summary ---\n" + table)
+    except ImportError:
+        logger.warning("Tabulate library not found. Displaying basic list instead.")
+        logger.info("\n--- Detected Pattern Summary ---")
+        for row in table_data:
+            logger.info(f"- Symbol: {row[0]}, Pattern: {row[1]}, Timeframe: {row[2]}, Status: {row[3]}")
+    except Exception as e:
+        logger.error(f"Error displaying pattern summary table: {e}")
+        # Fallback to basic logging
+        logger.info("\n--- Detected Pattern Summary (Fallback) ---")
+        for result in results:
+            logger.info(str(result))
 
 # --- Helper Function to Request Historical Data ---
-def request_historical_data_for_pattern(app, symbol, pattern_type):
+def request_historical_data_for_pattern(app, symbol, pattern_type, barSize="30 mins", duration="2 D"):
     """
     Requests historical data appropriate for a specific pattern detection.
     
@@ -379,6 +405,8 @@ def request_historical_data_for_pattern(app, symbol, pattern_type):
         app (IBKRApp): The connected IBKR application instance.
         symbol (str): The stock symbol.
         pattern_type (str): "h_pattern" or "30min_pivot"
+        barSize (str): The bar size for the historical data (e.g., "1 min", "30 mins", "1 day").
+        duration (str): The duration string (e.g., "1 D", "2 W").
     
     Returns:
         tuple: (req_id, df) - The request ID and resulting DataFrame, or (None, None) on failure.
@@ -395,17 +423,19 @@ def request_historical_data_for_pattern(app, symbol, pattern_type):
     app.historical_data_store[req_id] = []
     
     # Configure request parameters based on pattern type
-    if pattern_type == "h_pattern":
-        # For h-pattern, 30-minute or 1-hour data for a longer period
-        barSize = "30 mins"
-        duration = "2 D"  # 2 days
-    elif pattern_type == "30min_pivot":
-        # For 30-min pivot pattern, 30-minute data for enough bars to see inside pattern
-        barSize = "30 mins"
-        duration = "1 D"  # 1 day
-    else:
-        logger.error(f"Unknown pattern type: {pattern_type}")
-        return None, None
+    # barSize and duration are now passed as arguments
+    # if pattern_type == "h_pattern":
+    #     # For h-pattern, 30-minute or 1-hour data for a longer period
+    #     barSize = "30 mins" # Removed
+    #     duration = "2 D"  # 2 days # Removed
+    # elif pattern_type == "30min_pivot":
+    #     # For 30-min pivot pattern, 30-minute data for enough bars to see inside pattern
+    #     # Keeping 30 mins as default for pivot, but allow override if needed later
+    #     # barSize = "30 mins" # Use default or passed value
+    #     duration = "1 D"  # 1 day # Use passed value
+    # else:
+    #     logger.error(f"Unknown pattern type: {pattern_type}") # This check might be redundant now
+    #     return None, None
     
     # Common parameters
     endDateTime = ""  # now
@@ -449,6 +479,15 @@ def request_historical_data_for_pattern(app, symbol, pattern_type):
 if __name__ == "__main__":
     logger.info("Starting Trading Pattern Detection Application...")
     
+    # Define timeframes to check for H-patterns
+    # TODO: Potentially move to config or command-line args
+    H_PATTERN_TIMEFRAMES = ["5 mins", "15 mins", "30 mins", "1 hour"] 
+    # Define default duration for H-patterns (can be adjusted per timeframe if needed)
+    H_PATTERN_DURATION = "2 D" 
+    # Define fixed timeframe and duration for 30-min pivot
+    PIVOT_TIMEFRAME = "30 mins"
+    PIVOT_DURATION = "1 D"
+
     # Initialize IBKR connection
     app = IBKRApp()
     
@@ -476,7 +515,8 @@ if __name__ == "__main__":
     db_conn = initialize_database()
     
     # List to store pattern detection results
-    pattern_results = []
+    # Each item will represent a DETECTED pattern
+    pattern_results = [] 
     
     # --- Run Stock Screener --- #
     logger.info("--- Running Stock Screener to Find Target Symbols ---")
@@ -496,62 +536,89 @@ if __name__ == "__main__":
     for symbol in target_symbols:
         logger.info(f"Analyzing patterns for {symbol}...")
         
-        # Initialize result dictionary for this symbol
-        result = {
-            'symbol': symbol,
-            'date': datetime.datetime.now().strftime('%Y-%m-%d'),
-            'h_pattern': False,
-            'pivot_pattern': 'none',
-            'notes': ''
-        }
-        
-        # --- Check for H-Pattern --- #
-        req_id, h_pattern_data = request_historical_data_for_pattern(app, symbol, "h_pattern")
-        
-        if h_pattern_data is not None and not h_pattern_data.empty:
-            # Check for h-pattern
-            h_pattern_detected = patterns.detect_h_pattern(h_pattern_data)
-            result['h_pattern'] = h_pattern_detected
+        # --- Check for H-Pattern across multiple timeframes --- #
+        h_pattern_found_on_any_tf = False
+        for tf in H_PATTERN_TIMEFRAMES:
+            logger.info(f"Checking H-Pattern for {symbol} on {tf} timeframe...")
             
-            if h_pattern_detected:
-                logger.info(f"!!! H-PATTERN DETECTED for {symbol} !!!")
-                result['notes'] += "H-pattern detected. "
+            # Request data for this specific timeframe
+            req_id, h_pattern_data = request_historical_data_for_pattern(
+                app, symbol, "h_pattern", barSize=tf, duration=H_PATTERN_DURATION
+            )
+            
+            if h_pattern_data is not None and not h_pattern_data.empty:
+                # Check for h-pattern
+                h_pattern_detected = patterns.detect_h_pattern(h_pattern_data)
+                
+                if h_pattern_detected:
+                    logger.info(f"!!! H-PATTERN DETECTED for {symbol} on {tf} timeframe !!!")
+                    h_pattern_found_on_any_tf = True
+                    # Append a specific result for this detection
+                    pattern_results.append({
+                        'symbol': symbol,
+                        'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+                        'pattern_type': 'h_pattern',
+                        'timeframe': tf, 
+                        'status': 'Detected', # Explicit status
+                        'notes': f"H-pattern detected on {tf}."
+                    })
+                # else:
+                    # No need to log absence for every timeframe unless verbose=True?
+                    # logger.info(f"No h-pattern detected for {symbol} on {tf}")
+                
+                # Clean up data for this request
+                if req_id in app.historical_data_store:
+                    del app.historical_data_store[req_id]
             else:
-                logger.info(f"No h-pattern detected for {symbol}")
-            
-            # Clean up data for this request
-            if req_id in app.historical_data_store:
-                del app.historical_data_store[req_id]
-        else:
-            logger.warning(f"Could not retrieve or process h-pattern data for {symbol}.")
-            result['notes'] += "Failed to retrieve h-pattern data. "
-        
+                logger.warning(f"Could not retrieve or process h-pattern data for {symbol} on {tf}.")
+                # Optionally log failed attempts if needed
+                # pattern_results.append({
+                #     'symbol': symbol, 'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+                #     'pattern_type': 'h_pattern', 'timeframe': tf, 'status': 'Data Error',
+                #     'notes': f"Failed to get data for {tf}."
+                # })
+
+            # Small pause between timeframe requests for the same symbol
+            time.sleep(0.5) # Shorter pause than between symbols
+
+        if not h_pattern_found_on_any_tf:
+             logger.info(f"No h-pattern detected for {symbol} on any checked timeframe.")
+
         # --- Check for 30-Minute Pivot Pattern --- #
-        req_id, pivot_pattern_data = request_historical_data_for_pattern(app, symbol, "30min_pivot")
+        logger.info(f"Checking 30min Pivot Pattern for {symbol}...")
+        req_id, pivot_pattern_data = request_historical_data_for_pattern(
+            app, symbol, "30min_pivot", barSize=PIVOT_TIMEFRAME, duration=PIVOT_DURATION
+        )
         
         if pivot_pattern_data is not None and not pivot_pattern_data.empty:
             # Check for 30-min pivot
             pivot_result = patterns.detect_30_min_pivot(pivot_pattern_data)
-            result['pivot_pattern'] = pivot_result
             
-            if pivot_result == "break_up":
-                logger.info(f"!!! 30-MINUTE PIVOT (UPWARD BREAK) DETECTED for {symbol} !!!")
-                result['notes'] += "30-min pivot with upward break detected. "
-            elif pivot_result == "break_down":
-                logger.info(f"!!! 30-MINUTE PIVOT (DOWNWARD BREAK) DETECTED for {symbol} !!!")
-                result['notes'] += "30-min pivot with downward break detected. "
+            if pivot_result and pivot_result != 'none': # Assuming 'none' or None means not detected
+                pivot_status = f"Detected ({pivot_result})" # e.g., Detected (break_up)
+                logger.info(f"!!! 30-MINUTE PIVOT ({pivot_result.upper()}) DETECTED for {symbol} !!!")
+                pattern_results.append({
+                    'symbol': symbol,
+                    'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+                    'pattern_type': '30min_pivot',
+                    'timeframe': PIVOT_TIMEFRAME, # Store the timeframe used
+                    'status': pivot_status,
+                    'notes': f"30-min pivot ({pivot_result}) detected."
+                })
             else:
-                logger.info(f"No 30-minute pivot detected for {symbol}")
+                 logger.info(f"No 30-minute pivot detected for {symbol}")
             
             # Clean up data for this request
             if req_id in app.historical_data_store:
                 del app.historical_data_store[req_id]
         else:
             logger.warning(f"Could not retrieve or process 30-min pivot data for {symbol}.")
-            result['notes'] += "Failed to retrieve 30-min pivot data. "
-        
-        # Add result to results list
-        pattern_results.append(result)
+            # Optionally log this failure
+            # pattern_results.append({
+            #     'symbol': symbol, 'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+            #     'pattern_type': '30min_pivot', 'timeframe': PIVOT_TIMEFRAME, 'status': 'Data Error',
+            #     'notes': "Failed to get data for 30min pivot."
+            # })
         
         # Small pause between symbols to manage request rate
         time.sleep(1)
